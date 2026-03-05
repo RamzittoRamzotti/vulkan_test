@@ -3,60 +3,56 @@ import asyncio
 import struct
 import zlib
 
-from multiprocessing import Process, Queue
-from concurrent.futures import  ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 
 MAX_CHUNK = 1024 * 1024 * 3
 
 _executor = ThreadPoolExecutor()
 
-def make_png_chunk(type, data):
-    length = struct.pack("!I", len(data))
-    chunk_type = type.encode('ascii')
-    crc = struct.pack("!I", zlib.crc32(chunk_type + data) & 0xffffffff)
-    return length + chunk_type + data + crc
 
-def generate_random_png(width=256, height=256):
+def make_png_chunk(chunk_type, data):
+    length = struct.pack("!I", len(data))
+    type_bytes = chunk_type.encode('ascii')
+    crc = struct.pack("!I", zlib.crc32(type_bytes + data) & 0xFFFFFFFF)
+    return length + type_bytes + data + crc
+
+
+def generate_random_png(width, height):
     yield b'\x89PNG\r\n\x1a\n'
-    
+
     ihdr_data = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
     yield make_png_chunk("IHDR", ihdr_data)
-    count = 0
+
     compressor = zlib.compressobj()
+    buf = bytearray()
+
     for _ in range(height):
-        row = bytearray([0]) 
-        for _ in range(width):
-            row.extend(random.randbytes(3))
-            count += 3
-            if count >= MAX_CHUNK:
-                compressed_data = compressor.compress(bytes(row))
-                yield make_png_chunk("IDAT", compressed_data)
-                row = bytearray([0])
-                count = 0
-                
-        yield make_png_chunk("IDAT", compressor.compress(bytes(row)))
-    yield make_png_chunk("IDAT", compressor.flush())
+        row = b'\x00' + random.randbytes(width * 3)
+        buf.extend(compressor.compress(row))
+
+        while len(buf) >= MAX_CHUNK:
+            yield make_png_chunk("IDAT", bytes(buf[:MAX_CHUNK]))
+            del buf[:MAX_CHUNK]
+
+    buf.extend(compressor.flush())
+    if buf:
+        yield make_png_chunk("IDAT", bytes(buf))
 
     yield make_png_chunk("IEND", b"")
 
 
-def iterate_png(q, width, height):
-    for chunk in generate_random_png(width, height):
-        q.put(chunk)
-    q.put("end")
-    
-    
 async def process_image(width, height):
     loop = asyncio.get_event_loop()
-    q = Queue()
-    p = Process(target=iterate_png, args=(q, width, height))
-    p.start()
+    gen = generate_random_png(width, height)
+
+    def get_next():
+        try:
+            return next(gen)
+        except StopIteration:
+            return None
+
     while True:
-        data = await loop.run_in_executor(_executor, q.get)
-        if data == "end":
+        chunk = await loop.run_in_executor(_executor, get_next)
+        if chunk is None:
             break
-        yield data
-    await loop.run_in_executor(_executor, p.join)
-    
-    
-    
+        yield chunk
